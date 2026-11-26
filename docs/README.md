@@ -1,78 +1,72 @@
-# BloodRayne: Terminal Cut 简体中文化工作区
+# 工程与引擎格式说明
 
-本目录是汉化项目的工具与验证包。**不会自动修改游戏文件**，安装是手动一步。
+本文档整理了 *BloodRayne: Terminal Cut* 简体中文汉化工程的实测引擎机制、文件格式规范与核心脚本用法。
+
+> [!NOTE]
+> 文中第三、四节保留了项目早期搭建最小验证包时的排查清单与路线规划，供查阅历史背景或复现单步验证使用；完整的最新构建与发布流程请参见根目录 [README.md](../README.md)。
 
 ---
 
-## 一、已确认的引擎事实
+## 一、已确认的引擎机制与文件格式
 
-这些都是从游戏文件里实测出来的，不是推测。
+以下结论均来自对游戏文件与可执行程序的实测及反汇编，而非推测。
 
-### POD3 封包格式（已完全解开）
+### 1. POD3 封包格式
 
-```
+```text
 0x000  "POD3"
-0x004  u32   文件头 CRC = crc32_mpeg2(file[0x008:0x120])
+0x004  u32       文件头 CRC = crc32_mpeg2(file[0x008:0x120])
 0x008  char[80]  注释
-0x058  u32   文件数
-0x05C  u32   审计记录数
-0x060  u32   revision
-0x064  u32   priority
-0x108  u32   索引偏移
-0x10C  u32   用途不明，原样保留
-0x110  u32   名字表字节数  ★ 打包时必须重算
-0x120  ...   文件数据（按索引顺序连续排列）
+0x058  u32       文件数
+0x05C  u32       审计记录数
+0x060  u32       revision
+0x064  u32       priority
+0x108  u32       索引偏移
+0x10C  u32       用途不明，原样保留
+0x110  u32       名字表字节数  ★ 增删文件或改名时必须重算
+0x120  ...       文件数据（按索引顺序连续排列）
 <idx>  索引项 × N，每项 20 字节：
          u32 名字偏移（相对名字表起始）
          u32 大小
          u32 数据偏移
-         u32 unix 时间戳
+         u32 Unix 时间戳
          u32 crc32_mpeg2(数据)
 <名字表>  以 NUL 分隔
 <审计区>  每条 312 字节，纯开发期记录，引擎不读
 ```
 
-**校验算法：CRC-32/MPEG-2**（poly `0x04C11DB7`，init `0xFFFFFFFF`，不反射，末尾不异或）。
+- **校验算法**：`CRC-32/MPEG-2`（多项式 `0x04C11DB7`，初始值 `0xFFFFFFFF`，输入/输出均不反射，末尾不异或）。
+- **逐字节一致性**：`podtool.py` 已对 `ENGLISH`、`JAPANESE`、`RUSSIAN`、`FRENCH`、`ITALIAN`、`SPANISH` 六个语言包做过“解包 → 重打包”往返测试，输出与原文件逐字节一致。
 
-### ⚠ 踩过的坑：`0x110` 名字表长度
+#### 注意事项：`0x110` 名字表字节数
 
-`0x110` 曾被误判为 build id。它其实是**名字表的字节数**，六个语言包加
-`PCART` / `STARTUP` / `WORLD` 全部吻合。
+`0x110` 字段早期曾被误认为 build ID，实测为**名字表的字节长度**（六个语言包以及 `PCART`、`STARTUP`、`WORLD` 均完全吻合）。
 
-只要增删文件或改文件名，这个字段就必须重算。写错的后果很隐蔽：
-**所有 CRC 照样验证通过**，但引擎按错误长度读名字表，直接拒绝挂载，弹
-`Cannot mount ...` / `PODMAIN.CPP`。
+只要增删包内文件或修改文件名，该字段就必须重新计算。若未更新，虽然**所有 CRC 仍会通过校验**，但引擎会按错误长度读取名字表并直接拒绝挂载，弹出 `Cannot mount ...` / `PODMAIN.CPP`。`podtool.py verify` 已加入该项结构校验。
 
-`podtool.py verify` 现在会显式检查这一项，不要只看 CRC。
+#### 引擎自带的报错提示 Bug
 
-### ⚠ 引擎自带的报错 bug
+挂载失败时，引擎弹窗显示的文件名存在硬编码错误：`0x4F4E48` 处实际压入的是 `JAPANESE.POD` 进行挂载，但失败分支 `0x4F4E55` 处压入的却是 `"Cannot mount RUSSIAN.POD"`（原开发复制俄语分支代码时漏改）。
 
-挂载失败时弹的文件名**是错的**。`0x4F4E48` 处压入 `JAPANESE.POD` 调用挂载，
-失败分支在 `0x4F4E55` 压的却是 `"Cannot mount RUSSIAN.POD"` 字面量——原作者
-从俄语那段复制粘贴忘了改。
+排查挂载失败时请**以报错行号为准，不要轻信弹窗文件名**：
 
-**认行号，不要认文件名**：
+| 行号（Line） | 实际挂载失败的封包 |
+| --- | --- |
+| `145` (`0x91`) | `RUSSIAN.POD` |
+| **`148` (`0x94`)** | **`JAPANESE.POD`** |
 
-| Line | 实际失败的包 |
-|---|---|
-| 145 (0x91) | RUSSIAN.POD |
-| **148 (0x94)** | **JAPANESE.POD** |
+### 2. 文本结构
 
-`podtool.py` 对 ENGLISH / JAPANESE / RUSSIAN / FRENCH / ITALIAN / SPANISH
-六个包做过解包→重打包，输出与原文件**逐字节一致**。
+- 各语言分别封装在独立 POD 中，其中 `ENGLISH.POD` 仅 405 KB。
+- 剧情与关卡文本分布在 43 个 `.txt` 文件中，格式为 `键, 说话人, 正文`。
+- `MSGLIST.TXT` 存放 UI 界面字符串，格式为 `"英文原文", "译文"`。
+- 全部待译文本约 **2 万词 / 152 KB**。
 
-### 文本
+### 3. 双字节支持机制
 
-- 各语言一个独立 POD，`ENGLISH.POD` 仅 405 KB
-- 43 个 `.txt`，格式 `键, 说话人, 正文`，正文即待译内容
-- `MSGLIST.TXT` 是 UI 串，格式 `"英文原文", "译文"`
-- 总量约 **2 万词 / 152 KB**
+`MSGLIST.TXT` 前 6 行为语言元数据，日文原版内容如下：
 
-### 双字节支持（关键）
-
-`MSGLIST.TXT` 前 6 行是元数据，日语版内容为：
-
-```
+```text
 Version
 0
 Double byte support
@@ -81,102 +75,85 @@ Double byte font
 "ＭＳ Ｐゴシック"        ← 字体名
 ```
 
-`rayne1.exe` 中 `CreateFontA` 调用点在 `0x578C14`，逆序压栈可读出
-`fdwCharSet = 1` = **DEFAULT_CHARSET**——**没有硬编码 Shift-JIS**。
-全文 `.text` 段也搜不到 `0x81/0x9F/0xE0` 一类的 SJIS 前导字节范围比较。
-结论：字符集跟随系统 ANSI 代码页，**不需要改 exe**。
+在 `rayne1.exe` 的 `0x578C14` 处调用 `CreateFontA` 时，传入的 `fdwCharSet = 1`（即 `DEFAULT_CHARSET`），未硬编码 Shift-JIS；整个 `.text` 段也不存在 `0x81` / `0x9F` / `0xE0` 一类的 SJIS 前导字节范围判断。因此字符集直接跟随系统 ANSI 代码页，**无需修改可执行文件即可支持 GBK**。
 
-### 字体
+### 4. 位图字体格式（`.TEX` / `.FNT`）
 
-`0x446457` 处按字体 id 分发：`7` → fnte_pfd，`6` → **dbcsfont.fnt**，其余 → brfont.fnt。
-所以双字节文本走的是预生成图集，不是运行时 GDI 渲染——**中文必须自己造图集**。
+在 `0x446457` 处，引擎按语言/字体 ID 分发字体资源：`7` 走 `fnte_pfd`，`6` 走 **`dbcsfont.fnt`**，其余走 `brfont.fnt`。双字节文本使用预生成的位图图集，而非运行时 GDI 渲染，因此中文需要自行生成字库图集。
 
-**`.TEX` 格式**：792 字节头 + 两个 8-bit 平面
+- **`.TEX` 文件**：792 字节文件头 + 两个 8-bit 平面。
+  ```text
+  头 u32: [2, 2, width, height, 0, 0, 0xFF000000, 0xFFFFFFFF]
+  平面 0: 亮度（原版恒为 0x01）
+  平面 1: Alpha（即字形覆盖率）
+  ```
+- **`.FNT` 文件**（version `1001`，纯文本）：
+  ```text
+  // .FNT version
+  1001
+  // charSpacing, lineHeight, lineSpacing, shadowXOffset, shadowYOffset
+  2,79,2,0,0
+  // firstChar, charCount
+  33,1253
+  <码位>,<x>,<y>,<宽>,<高>,<顶部间距>,<u0>,<v0>,<u1>,<v1>
+  ```
 
-```
-头 u32: [2, 2, width, height, 0, 0, 0xFF000000, 0xFFFFFFFF]
-平面 0: 亮度（原版恒为 0x01）
-平面 1: alpha，即字形覆盖
-```
+#### 注意事项：`.FNT` 头部第二个数字是闭区间上界
 
-**`.FNT` 格式**（version 1001，纯文本）
+文件内自带注释写的是 `// firstChar, charCount`，但**原版注释本身是误导性的**。引擎实际按 `second - first + 1` 分配槽位并读取对应条目，因此第二个数字实际含义为 `first + 条目数 - 1`（闭区间上界）。随游戏发布的 5 套字体全部吻合：
 
-```
-// .FNT version
-1001
-// charSpacing, lineHeight, lineSpacing, shadowXOffset, shadowYOffset
-2,79,2,0,0
-// firstChar, charCount
-33,1253
-<码位>,<x>,<y>,<宽>,<高>,<顶部间距>,<u0>,<v0>,<u1>,<v1>
-```
+| 字体 | `first` | `second` | 实际条目数 | `second - first + 1` |
+| --- | ---: | ---: | ---: | ---: |
+| `DBCSFONT` | 33 | 1253 | 1221 | 1221 ✔ |
+| `BRFONT` | 33 | 255 | 223 | 223 ✔ |
+| `BRBIGFONT` | 33 | 255 | 223 | 223 ✔ |
+| `FONTCOUR` | 33 | 255 | 223 | 223 ✔ |
+| `BRFONT_RU` | 33 | 255 | 223 | 223 ✔ |
 
-#### ⚠ 第二个数字不是「字形数量」
+如果误填为实际条目数，游戏**不会报错或崩溃**，但超出槽位范围的字形会被静默丢弃；由于条目按码位排序，游戏中表现为码位靠后的汉字全部显示为空白。`mkdbcsfont.py` 已写入正确的上界并在生成后自检每个字形在图集中均有像素。
 
-文件里的注释写的是 `// firstChar, charCount`，**这个注释是错的**。
-引擎实际按 `second - first + 1` 分配槽位，并只读这么多条。所以它是一个
-「闭区间上界」，正确写法是 `first + 条目数 - 1`。
-
-五个随游戏发布的字体全部吻合，无一例外：
-
-| 字体 | first | second | 实际条目 | second-first+1 |
-|---|---|---|---|---|
-| DBCSFONT | 33 | 1253 | 1221 | 1221 ✔ |
-| BRFONT | 33 | 255 | 223 | 223 ✔ |
-| BRBIGFONT | 33 | 255 | 223 | 223 ✔ |
-| FONTCOUR | 33 | 255 | 223 | 223 ✔ |
-| BRFONT_RU | 33 | 255 | 223 | 223 ✔ |
-
-写成原始数量的后果同样很隐蔽：**不报错、不崩溃**，超出
-`(数量 - first)` 的字形被静默丢弃，游戏里表现为**部分汉字显示为空白**，
-而且因为条目按码位排序，空白的总是码位靠后的那批。
-
-`mkdbcsfont.py` 现在会写正确的上界，并在生成后自检每个声明的字形在图集里
-确实有像素。
-
-码位是多字节编码的大端整数值（原版是 Shift-JIS，中文用 GBK）。
-原版 `DBCSFONT.TEX` 是 1024×1024，只装了 **1221 个字形**——即日文译文实际用到的字，
-不是完整字库。中文同理，按译文用字生成即可。
+码位为多字节编码的大端整数值（日文原版为 Shift-JIS，简体中文为 GBK）。原版 `DBCSFONT.TEX` 为 `1024 × 1024`，仅收录日文译文实际用到的 1221 个字形；中文同理，按实际译文用字生成即可。
 
 ---
 
-## 二、工具
+## 二、工具脚本与常用命令
 
-| 文件 | 用途 |
-|---|---|
-| `podtool.py` | POD3 解包 / 打包 / 校验，`list`·`unpack`·`pack`·`verify` |
-| `extract_font.py` | 从 `PCART.POD` 抽出全部字体资源 |
-| `mkdbcsfont.py` | 按译文用字生成中文 `DBCSFONT.TEX` / `.FNT`，容量不够自动扩图集 |
-| `textio.py` | 文本导出成 CSV 对照表 / 从 CSV 回填 |
-| `build_release_from_japanese.py` | 从日文源文本表生成“基于日文”的 `JAPANESE.POD` |
-| `generate_hardsub_ass_from_tsv.py` | 从视频字幕翻译 TSV 生成四个 per-video ASS |
-| `build_test_pack.py` | 一键产出验证包 |
-| `stress_test.py` | 生成大字库压力测试包 |
-| `build_hardsub_bik.py` | 给 `INTRO` / `OUTRO5` 烧简中硬字幕并用 RAD Video Tools 重压 BIK |
+| 脚本 | 用途 |
+| --- | --- |
+| `podtool.py` | POD3 解包、打包与结构校验（`list` / `unpack` / `pack` / `verify`） |
+| `extract_font.py` | 从 `PCART.POD` 提取全部字体资源 |
+| `mkdbcsfont.py` | 按译文用字生成中文 `DBCSFONT.TEX` / `.FNT`，容量不足时自动扩展图集 |
+| `textio.py` | 文本导出为 CSV / TSV 对照表、进度统计与回填 |
+| `build_release_from_japanese.py` | 基于日文源文本表构建 `JAPANESE.POD` |
+| `generate_hardsub_ass_from_tsv.py` | 从视频字幕 TSV 生成四份独立 ASS 字幕 |
+| `build_hardsub_bik.py` | 为 `INTRO` / `OUTRO5` 烧录简中硬字幕并调用 RAD Video Tools 重压 BIK |
+| `build_test_pack.py` | （早期辅助脚本）一键生成最小验证包 |
+| `stress_test.py` | （早期辅助脚本）生成大字库容量压力测试包 |
 
-### 翻译流程
+### 文本翻译与回填流程
 
 ```bash
-# 1. 导出对照表（UTF-8 BOM，Excel 直接打开）
+# 1. 导出对照表（UTF-8 BOM，可直接用 Excel 打开）
 python textio.py export "游戏根目录" 翻译表.csv
 
-# 2. 填 chinese 列（其余列不要动，file/line 是回填定位用的）
+# 2. 填写 chinese 列（请勿修改 file / line 等定位列）
 
-# 3. 随时看进度
+# 3. 查看翻译进度
 python textio.py stats 翻译表.csv
 
-# 4. 回填 + 打包
+# 4. 回填译文并打包
 python textio.py import "游戏根目录" 翻译表.csv work/
 ```
 
-CSV 列：`file, line, kind, key, speaker, english, chinese, note`
+表格列结构为：`file, line, kind, key, speaker, english, chinese, note`。其中 `kind` 分为三类：
 
-`kind` 三种：`voice` 有配音的台词（1342 条）、`hud` 任务目标等界面文字
-（405 条）、`ui` 设置与系统串（496 条）。共 **2243 条 / 约 15000 词**。
+- `voice`：有配音的对白（1342 条）
+- `hud`：任务目标等界面提示（405 条）
+- `ui`：设置与系统字符串（496 条）
 
-未填的行会自动回退英文，所以可以分批翻译、随时出包测试。
+总计 **2243 条 / 约 15,000 词**。未填写的条目会自动回退为英文原文，方便分批翻译并随时出包测试。
 
-常用命令：
+### POD3 封包常用命令
 
 ```bash
 python podtool.py list   ENGLISH.POD
@@ -185,82 +162,56 @@ python podtool.py pack   work/ out.POD --template ENGLISH.POD
 python podtool.py verify out.POD
 ```
 
-硬字幕构建：
+`unpack` 会额外生成 `_pod_manifest.txt`（记录原始文件名大小写与时间戳）和 `_pod_audit.bin`（保留原审计区），`pack` 依赖这两项实现与原封包逐字节一致的重打包。
 
-```bash
+### 过场视频硬字幕构建
+
+```powershell
 python zh_cn_tools\build_hardsub_bik.py . --source-dir zh_cn_tools\backup\video_original
 ```
 
-输出写到 `zh_cn_tools\hardsub_dist\`。确认无误后可加 `--install` 覆盖安装到
-`video\`；安装时会先备份原版 BIK 到 `zh_cn_tools\backup\video_original\`。
-
-`unpack` 会额外写出 `_pod_manifest.txt`（原始文件名大小写与时间戳）和
-`_pod_audit.bin`（审计区原样保留），`pack` 靠它们复原字节级一致的输出。
+产物默认输出至 `zh_cn_tools\hardsub_dist\`。检查无误后可追加 `--install` 覆盖安装到 `video\`；脚本会在覆盖前自动将原版 BIK 备份至 `zh_cn_tools\backup\video_original\`。
 
 ---
 
-## 三、验证包怎么用
+## 三、早期最小验证包参考
 
-`dist/JAPANESE.POD` 是最小验证包，内容：
+项目初期曾使用 `dist/JAPANESE.POD` 最小验证包来验证核心技术链路，包含：
 
-- 12 条通用 UI 串译为中文，GBK 编码
-- 双字节开关置 1，字体名改为 `黑体`
-- 其余未翻译内容回退为**英文**（不是日文），所以不会出现乱码干扰判断
-- 内含按用字生成的中文 `ART\DBCSFONT.TEX` + `DATA\DBCSFONT.FNT`
-  （53 个汉字 + 原版 94 个 ASCII 字形逐像素保留）
+- 12 条通用 UI 字符串的 GBK 简中译文（未翻译条目回退为英文，避免日文乱码干扰排查）
+- 双字节开关置 `1`
+- 按用字生成的 `ART\DBCSFONT.TEX` 与 `DATA\DBCSFONT.FNT`（53 个汉字 + 逐像素保留的原版 94 个 ASCII 字形）
 
-### 安装
+### 验证方法与检查项
 
-1. 备份原文件（`backup/JAPANESE.POD.bak` 已存一份）
-2. 把 `dist/JAPANESE.POD` 复制到游戏根目录，覆盖同名文件
-3. 启动游戏，在语言里选 **Japanese**
+将 `dist/JAPANESE.POD` 备份后覆盖到游戏根目录，启动游戏并在语言中选择 **Japanese**，按以下五项依次验证：
 
-### 看什么
+1. **中文正常显示**：设置界面出现「分辨率」「色深」「渲染器」「开始游戏」「恢复默认设置」等词条。
+2. **区域设置依赖**：确认是否需要 Locale Emulator 以代码页 936 启动（实测中文 Windows 下无需 LE）。
+3. **字体覆盖优先级**：确认语言 POD 内的 `DBCSFONT` 能正常覆盖 `PCART.POD` 里的同名资源，避免重打 477 MB 的 `PCART.POD`。
+4. **字形基线与位置**：若中文偏高或偏低，通过调整 `mkdbcsfont.py` 的 `--size` 与裁剪 `bearing` 修正。
+5. **长句断行**：检查中文长句在游戏内的换行行为。
 
-按重要性排序，逐条确认：
-
-1. **中文是否显示** —— 设置界面应出现「分辨率」「色深」「渲染器」「开始游戏」
-   「恢复默认设置」等字样
-2. **是否需要区域设置** —— 若显示为乱码，用 Locale Emulator 以简体中文(936)
-   启动 `rayne1.exe` 再试。这一条决定最终要不要给玩家附带 LE 或改 exe
-3. **字体覆盖是否生效** —— 若中文位置是空白或错字，说明语言 POD 覆盖不了
-   `PCART.POD` 里的字体。所有 POD 的 priority 都是 1000，优先级靠挂载顺序，
-   需要改走直接重打 `PCART.POD` 的路线（477 MB，慢但可行）
-4. **字形位置/基线** —— 中文若偏上偏下，调 `mkdbcsfont.py` 的 `--size`
-   和字形裁剪的 `bearing`
-5. **断行** —— 找一句长中文看是否按字断行
-
-### 重新生成
+重新生成验证包或切换字体示例：
 
 ```bash
 python build_test_pack.py "游戏根目录"
-```
-
-要换字体（例如换成系统里的思源黑体）：
-
-```bash
 python build_test_pack.py "游戏根目录" --font C:\Windows\Fonts\msyh.ttc --index 0
 ```
 
 ---
 
-## 四、后续路线
+## 四、技术路线总结
 
-**已解决**：封包格式、校验算法、文本格式、字体格式、字符集不需要改 exe。
+- **核心技术闭环**：POD3 封包与校验、文本格式、位图字库结构及无须改 exe 的双字节字符集支持均已打通。
+- **字库容量与选型**：实测字号 17 配合 `2048 × 2048` 图集可完整容纳 GB2312 一级全量 3755 字（仅占用 646px 高度，余量充足）。正式发布选用 **Noto Sans SC / 思源黑体**（SIL OFL 开源许可），避免打包不可再分发的系统商业字体。
+- **各子项结论**：
 
-**待验证**（就是上面那 5 条，跑一次验证包即可全部确认）。
-
-**剩余工作量**：
-
-| 项 | 量 | 说明 |
-|---|---|---|
-| 正文翻译 | ~2 万词 | 唯一的大头 |
-| UI 串 | ~250 条 | `MSGLIST.TXT` |
-| 字体图集 | 自动 | 已验证：字号 17 + 2048×2048 可装 GB2312 一级全量 3755 字，仅用到 646px，余量充足 |
-| 语言菜单加「中文」 | 可选 | 改 exe 里的 `Language\tJapanese` 字符串即可，纯观感 |
-| 过场视频硬字幕 | 采用 | 游戏 SRT 残留能解析但不渲染；最终发布改用硬字幕 `.bik` |
-| DE_C1CASTLE 缺字幕 | 已修 | `patch_castle_subtitles.py` 将 51 处 `dbConversation` 原地改成 `dbStartSay    ` |
-| 玩家工具 | 已合并 | `dist_tool\BloodRayneCNTool.exe`：文本/语音/视频字幕组合切换 + 高 DPI 鼠标修复，单文件 GUI；内嵌 Noto Sans SC 子集，跨系统显示简中 |
-
-字体建议用**思源黑体 / Noto Sans CJK SC**（OFL 许可，可随汉化包分发），
-不要直接打包 Windows 自带的黑体或微软雅黑。
+| 项目 | 体量 / 状态 | 说明 |
+| --- | --- | --- |
+| 正文与 UI 翻译 | ~2 万词 / ~250 条 UI | `MSGLIST.TXT` 与各关卡 `.txt` 均已完成首版发布 |
+| 字体图集 | 自动生成 | 按实际用字动态构建 `DBCSFONT.TEX` / `.FNT` |
+| 过场视频字幕 | 采用硬字幕 `.bik` | 引擎内置 SRT 残留仅解析不渲染，最终发布走硬字幕方案 |
+| `DE_C1CASTLE` 缺字幕 | 已修复 | `patch_castle_subtitles.py` 将 51 处 `dbConversation` 原地替换为 `dbStartSay    ` |
+| 玩家图形工具 | 已发布 | `BloodRayneCNTool.exe` 整合文本/语音/字幕/字体切换与高 DPI 修复，内嵌 Noto Sans SC 子集 |
+| 语言菜单显示「中文」 | 可选未做 | 需修改 exe 中的 `Language\tJapanese` 字符串，仅影响观感 |
